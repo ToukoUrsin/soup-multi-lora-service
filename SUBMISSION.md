@@ -4,7 +4,7 @@ An HTTP service that trains LoRA adapters for many jobs at once on Kaggle's 2×T
 
 ### Notebook
 
-https://www.kaggle.com/code/toukoursin/multi-lora-service-qwen3-solution-and-harness-run (GPU T4 ×2, internet on, the competition data with the harness kit attached). The notebook writes the solution to `/kaggle/working/solution` (`run.sh` with pinned versions, `server.py`, `worker.py`) and runs `bash run_stand.sh /kaggle/working/solution /kaggle/working/stand-out`. The same code is at https://github.com/ToukoUrsin/soup-multi-lora-service (Apache-2.0), together with the score.md of every harness run (`results/`) and the CPU equivalence test (`tests/equiv_cpu.py`).
+https://www.kaggle.com/code/toukoursin/multi-lora-service-qwen3-solution-and-harness-run (GPU T4 ×2, internet on, the competition data with the harness kit attached). The notebook writes the solution to `/kaggle/working/solution` (`run.sh` with pinned versions, `server.py`, `worker.py`) and runs `bash run_stand.sh /kaggle/working/solution /kaggle/working/stand-out`. The same code is at https://github.com/ToukoUrsin/soup-multi-lora-service (Apache-2.0, commit 53c5fc3ed4), together with the score.md of every harness run (`results/`) and the CPU equivalence test (`tests/equiv_cpu.py`).
 
 ### Your harness run
 
