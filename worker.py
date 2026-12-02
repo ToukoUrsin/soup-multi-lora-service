@@ -26,7 +26,7 @@ STEP_BUDGET = int(os.environ.get("MLORA_STEP_BUDGET", "4096"))     # real tokens
 FAST_BUDGET = int(os.environ.get("MLORA_FAST_BUDGET", "2048"))     # when a fast job is in the step
 MB_TOKENS = int(os.environ.get("MLORA_MB_TOKENS", "2304"))         # padded tokens per micro-batch (memory)
 MB_COST_ROWS = float(os.environ.get("MLORA_MB_OVERHEAD_TOK", "600"))  # per-micro-batch overhead in token units
-FAST_MAXJOBS = int(os.environ.get("MLORA_FAST_MAXJOBS", "4"))  # jobs in a step that has a fast job
+FAST_MAXJOBS = int(os.environ.get("MLORA_FAST_MAXJOBS", "1000000"))  # job cap for steps with a fast job (off: rejected)
 CE_CHUNK = 1024
 INIT_SCALE = 2.0 ** 14
 
