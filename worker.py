@@ -26,19 +26,34 @@ STEP_BUDGET = int(os.environ.get("MLORA_STEP_BUDGET", "4096"))     # real tokens
 FAST_BUDGET = int(os.environ.get("MLORA_FAST_BUDGET", "2048"))     # when a fast job is in the step
 MB_TOKENS = int(os.environ.get("MLORA_MB_TOKENS", "2304"))         # padded tokens per micro-batch (memory)
 MB_COST_ROWS = float(os.environ.get("MLORA_MB_OVERHEAD_TOK", "600"))  # per-micro-batch overhead in token units
+FAST_MAXJOBS = int(os.environ.get("MLORA_FAST_MAXJOBS", "4"))  # jobs in a step that has a fast job
 CE_CHUNK = 1024
 INIT_SCALE = 2.0 ** 14
 
 
-class Ctx:
-    segs = ()   # tuple of (start_row, end_row, job) for the current micro-batch
-
-
-CTX = Ctx()
-
 # LoRA groups: modules that share an input are fused into one base GEMM and one LoRA-A GEMM.
 GROUPS = (("qkv", ("q_proj", "k_proj", "v_proj")), ("o", ("o_proj",)), ("gu", ("gate_proj", "up_proj")),
           ("down", ("down_proj",)))
+MOD2G = {name: (g, m) for g, names in GROUPS for m, name in enumerate(names)}
+
+
+class GatherBmm(torch.autograd.Function):
+    """out[b] = x[b] @ w[idx[b]]^T for a stack w of per-job weights. The per-row weight copies are not kept for
+    backward (they are gathered again), so memory stays at the stack size whatever the number of rows."""
+
+    @staticmethod
+    def forward(ctx, x, w, idx):
+        ctx.save_for_backward(x, w, idx)
+        return torch.bmm(x, w.index_select(0, idx).transpose(1, 2))
+
+    @staticmethod
+    def backward(ctx, g):
+        x, w, idx = ctx.saved_tensors
+        wr = w.index_select(0, idx)
+        dx = torch.bmm(g, wr.to(g.dtype)) if ctx.needs_input_grad[0] else None
+        dwr = torch.bmm(g.transpose(1, 2), x.to(g.dtype))
+        dw = torch.zeros_like(w).index_add_(0, idx, dwr.to(w.dtype))
+        return dx, dw, None
 
 
 def rms(x, w, eps):
@@ -85,28 +100,26 @@ class LeanQwen3:
                        "gate_proj": (cfg.hidden_size, layers_inter), "up_proj": (cfg.hidden_size, layers_inter),
                        "down_proj": (layers_inter, cfg.hidden_size)}
 
-    def lora(self, y, x, li, g, segs):
-        if not segs:
+    def lora(self, y, x, li, g, st):
+        """Adds the LoRA deltas of every job in the micro-batch: row b uses the weights of job st["idx"][b]."""
+        if not st or g not in st:
             return y
-        parts, any_ = [], False
-        for s, e, job in segs:
-            ab = job.groups[li].get(g) if job.groups else None
-            if ab is None:
-                parts.append(None)
+        ent = st[g]
+        R = ent["R"]
+        if st["J"] == 1:
+            xa = F.linear(x, ent["A"][li][0]) * st["scale1"]
+        else:
+            xa = GatherBmm.apply(x, ent["A"][li], st["idx"]) * st["scale_rows"]
+        outs = []
+        for m, (bst, out_m) in enumerate(ent["B"]):
+            if bst is None:
+                outs.append(y.new_zeros(y.shape[:-1] + (out_m,)))
                 continue
-            a_cat, b_bd = ab
-            d = F.linear(F.linear(x[s:e], a_cat) * job.scaling, b_bd)
-            parts.append(d)
-            any_ = True
-        if not any_:
-            return y
-        if len(parts) == 1:
-            return y + parts[0]
-        full = [p if p is not None else y.new_zeros((e - s,) + tuple(y.shape[1:]))
-                for p, (s, e, _) in zip(parts, segs)]
-        return y + torch.cat(full, 0)
+            xm = xa[..., m * R:(m + 1) * R] if len(ent["B"]) > 1 else xa
+            outs.append(F.linear(xm, bst[li][0]) if st["J"] == 1 else GatherBmm.apply(xm, bst[li], st["idx"]))
+        return y + (torch.cat(outs, -1) if len(outs) > 1 else outs[0])
 
-    def forward(self, ids, segs):
+    def forward(self, ids, st):
         B, T = ids.shape
         x = F.embedding(ids, self.embed)
         pos = torch.arange(T, device=ids.device)[None]
@@ -115,7 +128,7 @@ class LeanQwen3:
         rep = self.nh // self.nkv
         for li, L in enumerate(self.layers):
             h = rms(x, L["ln1"], L["eps1"])
-            qkv = self.lora(F.linear(h, L["qkv"]), h, li, "qkv", segs)
+            qkv = self.lora(F.linear(h, L["qkv"]), h, li, "qkv", st)
             q, k, v = qkv.split((self.qd, self.kd, self.kd), dim=-1)
             q = rms(q.view(B, T, self.nh, self.hd), L["qn"], L["qeps"]).transpose(1, 2)
             k = rms(k.view(B, T, self.nkv, self.hd), L["kn"], L["keps"]).transpose(1, 2)
@@ -127,12 +140,12 @@ class LeanQwen3:
                 v = v[:, :, None].expand(B, self.nkv, rep, T, self.hd).reshape(B, self.nh, T, self.hd)
             att = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.hd ** -0.5)
             att = att.transpose(1, 2).reshape(B, T, self.qd)
-            x = x + self.lora(F.linear(att, L["o"]), att, li, "o", segs)
+            x = x + self.lora(F.linear(att, L["o"]), att, li, "o", st)
             h = rms(x, L["ln2"], L["eps2"])
-            gu = self.lora(F.linear(h, L["gu"]), h, li, "gu", segs)
+            gu = self.lora(F.linear(h, L["gu"]), h, li, "gu", st)
             gt, up = gu.chunk(2, dim=-1)
             a = F.silu(gt) * up
-            x = x + self.lora(F.linear(a, L["down"]), a, li, "down", segs)
+            x = x + self.lora(F.linear(a, L["down"]), a, li, "down", st)
         return rms(x, self.norm_w, self.norm_eps)
 
 
@@ -162,48 +175,30 @@ class Job:
         self.scale = INIT_SCALE
         self.good = 0
         self.dev = dev
-        self.params = {}
+        self.A = {}       # group -> fp32 [n_layers, n_modules, r, in]; rows of untargeted modules stay 0
+        self.B = {}       # module -> fp32 [n_layers, out, r]
         self.plist = []
         self.opt = None
-        self.groups = None
-        self.zero_blocks = {}
-
-    def build_groups(self, n_layers):
-        out = []
-        for li in range(n_layers):
-            d = {}
-            for g, names in GROUPS:
-                present = [n for n in names if (li, n) in self.params]
-                if not present:
-                    continue
-                if len(names) == 1:
-                    d[g] = self.params[(li, names[0])]
-                    continue
-                a = torch.cat([self.params[(li, n)][0] for n in present], 0) if len(present) > 1 \
-                    else self.params[(li, present[0])][0]
-                blocks = [self.params[(li, n)][1] if (li, n) in self.params else self.zero_blocks[n] for n in names]
-                d[g] = (a, torch.block_diag(*blocks))
-            out.append(d)
-        self.groups = out
 
     def init_params(self, shapes, n_layers):
         g = torch.Generator(device="cpu")
         g.manual_seed(self.seed)
-        for name in ALL:
-            self.zero_blocks[name] = torch.zeros(shapes[name][1], 0, device=self.dev)
+        A = {gn: torch.zeros(n_layers, len(names), self.r, shapes[names[0]][0]) for gn, names in GROUPS
+             if any(n in self.targets for n in names)}
         for li in range(n_layers):
             for name in ALL:
                 if name not in self.targets:
                     continue
-                fin, fout = shapes[name]
-                self.zero_blocks.setdefault(name, torch.zeros(fout, 0, device=self.dev))
+                fin = shapes[name][0]
                 a = torch.empty(self.r, fin)
                 bound = 1.0 / math.sqrt(fin)  # kaiming_uniform_(a=sqrt(5)) as in PEFT / nn.Linear
                 a.uniform_(-bound, bound, generator=g)
-                a = nn.Parameter(a.to(self.dev))
-                b = nn.Parameter(torch.zeros(fout, self.r, device=self.dev))
-                self.params[(li, name)] = (a, b)
-                self.plist += [a, b]
+                gn, m = MOD2G[name]
+                A[gn][li, m] = a
+        self.A = {gn: nn.Parameter(t.to(self.dev)) for gn, t in A.items()}
+        self.B = {name: nn.Parameter(torch.zeros(n_layers, shapes[name][1], self.r, device=self.dev))
+                  for name in ALL if name in self.targets}
+        self.plist = list(self.A.values()) + list(self.B.values())
         self.opt = torch.optim.AdamW(self.plist, lr=self.lr, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01,
                                      fused=self.dev.type == "cuda", foreach=None if self.dev.type == "cuda" else True)
 
@@ -214,7 +209,7 @@ class Job:
         return sum(len(self.rows[i][0]) for i in self.plan[self.done])
 
     def release(self):
-        self.params, self.plist, self.opt, self.rows, self.groups = {}, [], None, None, None
+        self.A, self.B, self.plist, self.opt, self.rows = {}, {}, [], None, None
 
 
 def plan_microbatches(lens):
@@ -265,10 +260,60 @@ class Trainer:
         self.hf = hf
         if self.cuda:
             torch.cuda.empty_cache()
+        self.zcache = {}
         self.jobs = {}
         self.stats = {"steps": 0, "rows": 0, "tokens": 0, "padded": 0, "redo": 0, "mb": 0, "busy_s": 0.0}
 
     # ------------------------------------------------------------ forward / loss
+    def _zeros(self, key, shape):
+        t = self.zcache.get(key)
+        if t is None:
+            t = self.zcache[key] = torch.zeros(shape, device=self.dev)
+        return t
+
+    def make_state(self, jobs, idx):
+        """Stacks the LoRA weights of the micro-batch's jobs (ranks padded to the largest) for the forward pass.
+        jobs: list of Job; idx: np array, row -> position in jobs."""
+        J, nL = len(jobs), self.n_layers
+        dt = self.dtype
+        st = {"J": J, "scale1": jobs[0].scaling}
+        if J > 1:
+            st["idx"] = torch.from_numpy(np.asarray(idx, dtype=np.int64)).to(self.dev, non_blocking=True)
+            sc = torch.tensor([j.scaling for j in jobs], dtype=torch.float32)[torch.from_numpy(np.asarray(idx))]
+            st["scale_rows"] = sc.to(self.dev, dt).view(-1, 1, 1)
+        for gn, names in GROUPS:
+            have = [j for j in jobs if gn in j.A]
+            if not have:
+                continue
+            R = max(j.r for j in have)
+            fin = self.shapes[names[0]][0]
+            As = []
+            for j in jobs:
+                a = j.A.get(gn)
+                if a is None:
+                    a = self._zeros(("A", gn, R), (nL, len(names), R, fin))
+                elif j.r < R:
+                    a = F.pad(a, (0, 0, 0, R - j.r))
+                As.append(a)
+            a_st = (torch.stack(As) if J > 1 else As[0][None]).to(dt).reshape(J, nL, len(names) * R, fin).unbind(1)
+            bents = []
+            for name in names:
+                fout = self.shapes[name][1]
+                if not any(name in j.B for j in jobs):
+                    bents.append((None, fout))
+                    continue
+                Bs = []
+                for j in jobs:
+                    b = j.B.get(name)
+                    if b is None:
+                        b = self._zeros(("B", name, R), (nL, fout, R))
+                    elif j.r < R:
+                        b = F.pad(b, (0, R - j.r))
+                    Bs.append(b)
+                bents.append(((torch.stack(Bs) if J > 1 else Bs[0][None]).to(dt).unbind(1), fout))
+            st[gn] = {"A": a_st, "B": bents, "R": R}
+        return st
+
     def _ce_chunk(self, h, t, w, jt, k):
         lg = F.linear(h, self.W).float()
         ce = F.cross_entropy(lg, t, reduction="none")
@@ -281,8 +326,8 @@ class Trainer:
         L = max(len(j.rows[i][0]) for j, i, _ in rows)
         B = len(rows)
         ids = np.full((B, L), self.pad_id, dtype=np.int64)
-        sel, tgt, wts, jts, segs = [], [], [], [], []
-        cur, start = None, 0
+        sel, tgt, wts, jts = [], [], [], []
+        mjobs, ridx = [], []
         for b, (j, i, w) in enumerate(rows):
             x, pos, t = j.rows[i]
             ids[b, :len(x)] = x
@@ -290,23 +335,19 @@ class Trainer:
             tgt.append(t)
             wts.append(np.full(len(pos), w, dtype=np.float32))
             jts.append(np.full(len(pos), slot_of[j.id], dtype=np.int64))
-            if j is not cur:
-                if cur is not None:
-                    segs.append((start, b, cur))
-                cur, start = j, b
-        segs.append((start, B, cur))
+            if not mjobs or mjobs[-1] is not j:
+                mjobs.append(j)
+            ridx.append(len(mjobs) - 1)
         dev = self.dev
         ids_t = torch.from_numpy(ids).to(dev, non_blocking=True)
         sel_t = torch.from_numpy(np.concatenate(sel)).to(dev, non_blocking=True)
         tgt_t = torch.from_numpy(np.concatenate(tgt)).to(dev, non_blocking=True)
         w_t = torch.from_numpy(np.concatenate(wts)).to(dev, non_blocking=True)
         jt_t = torch.from_numpy(np.concatenate(jts)).to(dev, non_blocking=True)
-        CTX.segs = tuple(segs)
-        for _, _, j in segs:
-            j.build_groups(self.n_layers)
         try:
             with torch.autocast(dev.type, dtype=torch.float16, enabled=self.cuda):
-                hs = self.lean.forward(ids_t, CTX.segs)
+                st = self.make_state(mjobs, ridx)
+                hs = self.lean.forward(ids_t, st)
                 h = hs.reshape(-1, self.H).index_select(0, sel_t)
                 total, per = 0.0, torch.zeros(k, device=dev)
                 for c in range(0, h.shape[0], CE_CHUNK):
@@ -316,9 +357,7 @@ class Trainer:
                     per = per + p_
             total.backward()
         finally:
-            CTX.segs = ()
-            for _, _, j in segs:
-                j.groups = None
+            st = None
         self.stats["mb"] += 1
         self.stats["padded"] += B * L
         return per
@@ -378,11 +417,15 @@ class Trainer:
     # ------------------------------------------------------------ export
     def export(self, j, cfg_json):
         sd = {}
-        for (li, name), (a, b) in j.params.items():
+        A16 = {gn: a.detach().to(torch.float16).cpu() for gn, a in j.A.items()}
+        for name, b in j.B.items():
+            gn, m = MOD2G[name]
+            b16 = b.detach().to(torch.float16).cpu()
             mod = "self_attn" if name in ATTN else "mlp"
-            pre = f"base_model.model.model.layers.{li}.{mod}.{name}"
-            sd[pre + ".lora_A.weight"] = a.detach().to(torch.float16).cpu().contiguous()
-            sd[pre + ".lora_B.weight"] = b.detach().to(torch.float16).cpu().contiguous()
+            for li in range(self.n_layers):
+                pre = f"base_model.model.model.layers.{li}.{mod}.{name}"
+                sd[pre + ".lora_A.weight"] = A16[gn][li, m].contiguous()
+                sd[pre + ".lora_B.weight"] = b16[li].contiguous()
         from safetensors.torch import save
         blob = save(sd, metadata={"format": "pt"})
         path = os.path.join(self.adir, j.id + ".tar")
@@ -398,13 +441,16 @@ class Trainer:
 
     # ------------------------------------------------------------ scheduling
     def pick(self):
+        """Fast jobs always step; batch jobs fill the step up to a token budget. With a fast job in the step the
+        budget and the number of jobs are capped so the fast job's steps stay short."""
         act = sorted(self.jobs.values(), key=lambda j: (j.tier != "fast", j.arrival))
         has_fast = act and act[0].tier == "fast"
         budget = FAST_BUDGET if has_fast else STEP_BUDGET
+        maxj = FAST_MAXJOBS if has_fast else 1 << 30
         out, tok = [], 0
         for j in act:
             t = j.step_tokens()
-            if out and tok + t > budget and not (j.tier == "fast"):
+            if j.tier != "fast" and out and (tok + t > budget or len(out) >= maxj):
                 continue
             out.append(j)
             tok += t

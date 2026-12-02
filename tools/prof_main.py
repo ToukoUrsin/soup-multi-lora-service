@@ -12,7 +12,7 @@ mp_ = snapshot_download("Qwen/Qwen3-0.6B")
 import worker as Wk
 import queue
 tr = Wk.Trainer(0, mp_, queue.Queue(), "/tmp")
-print("attn impl", tr.model.config._attn_implementation, flush=True)
+print("attn impl lean", flush=True)
 rng = np.random.default_rng(0)
 def fake(jid, n, ln, bs, r, targets):
     rows = []
@@ -31,29 +31,42 @@ def timeit(f, n=3):
 tr.add(fake("a", 400, 400, 8, 16, list(Wk.ALL)))
 ja = tr.jobs["a"]
 print("step 8x400", timeit(lambda: tr.train_step([ja])), flush=True)
+for (n, ln) in ((1, 200), (2, 300), (8, 200), (16, 128), (2, 1024), (4, 512)):
+    tr.add(fake("t", n * 8, ln, n, 16, list(Wk.ALL)))
+    jt = tr.jobs["t"]
+    print("step", n, "x", ln, round(timeit(lambda: tr.train_step([jt])), 4), flush=True)
+    jt.release(); del tr.jobs["t"]
+js = []
+for q in range(6):
+    tr.add(fake(f"s{q}", 16, 200, 1, 16, list(Wk.ALL))); js.append(tr.jobs[f"s{q}"])
+for k in (1, 2, 4, 6):
+    print("shared", k, "jobs 1x200", round(timeit(lambda: tr.train_step(js[:k])), 4), flush=True)
+for j in js: j.release()
+for q in range(6): del tr.jobs[f"s{q}"]
+print("peak GB", torch.cuda.max_memory_allocated() / 2**30, flush=True)
 # forward only, no grad
 ids = torch.randint(100, 50000, (8, 400), device="cuda")
 def fwd():
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
-        tr.model.model(input_ids=ids, use_cache=False)
+        tr.lean.forward(ids, ())
 print("fwd nograd base 8x400", timeit(fwd), flush=True)
 def fwd_lora():
-    Wk.CTX.segs = ((0, 8, ja),)
+    Wk.CTX.segs = ((0, 8, ja),); ja.build_groups(tr.n_layers)
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
-        tr.model.model(input_ids=ids, use_cache=False)
+        tr.lean.forward(ids, Wk.CTX.segs)
     Wk.CTX.segs = ()
 print("fwd nograd lora 8x400", timeit(fwd_lora), flush=True)
 def fb_lora():
-    Wk.CTX.segs = ((0, 8, ja),)
+    Wk.CTX.segs = ((0, 8, ja),); ja.build_groups(tr.n_layers)
     with torch.autocast("cuda", dtype=torch.float16):
-        h = tr.model.model(input_ids=ids, use_cache=False).last_hidden_state
+        h = tr.lean.forward(ids, Wk.CTX.segs)
     h.float().pow(2).mean().backward()
     Wk.CTX.segs = ()
     for p in ja.plist: p.grad = None
 print("fwd+bwd lora (no CE) 8x400", timeit(fb_lora), flush=True)
 def fwd_noac():
     with torch.no_grad():
-        tr.model.model(input_ids=ids, use_cache=False)
+        tr.lean.forward(ids, ())
 print("fwd nograd no-autocast base", timeit(fwd_noac), flush=True)
 x = torch.randn(3200, 1024, device="cuda", dtype=torch.float16); w = torch.randn(3072, 1024, device="cuda", dtype=torch.float16)
 def mm():

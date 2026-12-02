@@ -263,6 +263,7 @@ class Service:
                         r.status, r.done_at = "done", time.time()
                         self.on_gpu[g].pop(jid, None)
                         self.counters["done"] += 1
+                        log(f"done {jid} {r.tier} gpu{g} steps {done} wall {r.done_at - r.arrival:.1f}s")
                     self.dispatch()
                 elif kind == "failed":
                     _, g, jid, tb = ev
