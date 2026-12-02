@@ -24,9 +24,11 @@ for n, b in FILES.items():
 sh("pip list 2>/dev/null | grep -iE '^(torch|transformers|peft|accelerate|safetensors|soup-cli|numpy|trl|tokenizers|huggingface-hub) '")
 sh("nvidia-smi --query-gpu=name,memory.total --format=csv; nproc; free -g")
 
-def wait_ready(t=300):
+def wait_ready(t=300, p=None):
     t0 = time.time()
     while time.time() - t0 < t:
+        if p is not None and p.poll() is not None:
+            return None
         try:
             urllib.request.urlopen("http://127.0.0.1:8000/v1/stats", timeout=2).read()
             return time.time() - t0
@@ -37,7 +39,7 @@ def wait_ready(t=300):
 ok = True
 if MODE in ("quick", "quickfull"):
     p = subprocess.Popen(f"cd {SOL} && exec bash run.sh > {W}/quick-solution.log 2>&1", shell=True, start_new_session=True)
-    rt = wait_ready()
+    rt = wait_ready(p=p)
     print("ready after", rt, flush=True)
     if rt is None:
         sh(f"tail -80 {W}/quick-solution.log")

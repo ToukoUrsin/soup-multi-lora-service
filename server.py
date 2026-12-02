@@ -166,7 +166,7 @@ class Service:
                 log("worker ready", ev[1], ev[2])
             elif ev[0] == "fatal":
                 log("worker fatal", ev[1], ev[2])
-                raise SystemExit(1)
+                os._exit(1)
             else:
                 log("startup event", ev[:2])
         threading.Thread(target=self.events, daemon=True).start()
