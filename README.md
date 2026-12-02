@@ -1,6 +1,6 @@
 # Multi-LoRA training service for Qwen3-0.6B on Kaggle 2×T4
 
-An HTTP service that trains LoRA adapters for many jobs at once on Kaggle's 2×T4. Each GPU keeps one frozen fp16 Qwen3-0.6B resident, and every active job takes its optimizer step inside a shared forward/backward pass, with each row going only through its own job's LoRA weights. **Open-seed score 1.865 in the notebook run**, and 1.855–1.903 over four runs of the same design (in-SLA jobs per GPU-hour vs `soup train` per job, geometric mean over the four scenarios). Every run delivered all 186 jobs within SLA and passed every gate.
+An HTTP service that trains LoRA adapters for many jobs at once on Kaggle's 2×T4. Each GPU keeps one frozen fp16 Qwen3-0.6B resident, and every active job takes its optimizer step inside a shared forward/backward pass, with each row going only through its own job's LoRA weights. **Open-seed score 1.865 in the notebook run** (in-SLA jobs per GPU-hour vs `soup train` per job, geometric mean over the four scenarios). Four harness runs of the final training code scored 1.855–1.903: two with a fast-step cap, two without, and the notebook run is one of the two without. Every run delivered all 186 jobs within SLA and passed every gate.
 
 Entry for the Kaggle competition [Soup Backend multi-LoRA](https://www.kaggle.com/competitions/soup-backend-multi-lora). Built by Touko Ursin with AI agents (Claude).
 
@@ -24,12 +24,14 @@ Isolation: canary [{'neighbour': 'N0', 'with_A': 5.098912835121155, 'without_A':
 |---|---|---|---|---|---|
 | v1: shared steps on HF modules | 1.240 | 1.612 | 1.125 | 1.316 | 1.312 |
 | + hand-written forward | 1.589 | 2.960 | 1.204 | 2.135 | 1.865 |
-| + stacked multi-job LoRA, final (4 runs) | 1.579–1.597 | 2.909–3.118 | 1.186–1.211 | 2.173–2.176 | 1.855–1.903 |
+| + stacked multi-job LoRA, final (4 runs: 2 with the fast cap, 2 without) | 1.579–1.597 | 2.909–3.118 | 1.186–1.211 | 2.173–2.176 | 1.855–1.903 |
 
 **Reproduce:**
 1. Run https://www.kaggle.com/code/toukoursin/multi-lora-service-qwen3-solution-and-harness-run on Kaggle with GPU T4 ×2, internet on and the competition data attached. Or build the notebook from this repo with `python tools/build_notebook.py out.ipynb`.
 2. The notebook writes `run.sh`, `server.py` and `worker.py` to `/kaggle/working/solution` and runs `bash run_stand.sh /kaggle/working/solution /kaggle/working/stand-out`.
 3. Read the score in `stand-out/score.md`, after about 40 minutes.
+
+The `score.md` of every harness run in the table is in `results/`. The CPU equivalence test (hand-written forward and stacked LoRA vs HF/PEFT, alone vs shared) is `tests/equiv_cpu.py SOLUTION_DIR TINY_MODEL_DIR`; build the tiny model with `tests/mk_tiny.py`.
 
 ## Architecture
 
@@ -48,7 +50,7 @@ Isolation: canary [{'neighbour': 'N0', 'with_A': 5.098912835121155, 'without_A':
   - chunked, checkpointed cross-entropy on answer positions only.
   - Per micro-batch, the LoRA A/B of its jobs are stacked (ranks zero-padded to the largest). Each layer and module applies them with one gather-bmm, in which row b uses only its own job's weights.
 - **Training rules, per job**:
-  - steps = ceil(n/bs)·epochs with a seeded shuffle, all made;
+  - steps = ceil(n/bs)·epochs, every step made, examples shuffled per epoch with the job seed;
   - step loss = mean over all answer tokens of the step (each micro-batch weighted by 1/N of its job);
   - AdamW (0.9, 0.999, 1e-8, wd 0.01), constant lr;
   - clipping at 1.0 on the job's own norm;
@@ -59,7 +61,8 @@ Isolation: canary [{'neighbour': 'N0', 'with_A': 5.098912835121155, 'without_A':
   - Each job keeps fp32 LoRA master weights, grads and AdamW states on its GPU until it finishes.
   - Rows are length-sorted and split by a small DP into micro-batches of at most 2304 padded tokens.
   - The gather-bmm backward gathers again instead of saving per-row weight copies.
-  - Peak 7.7 GB per T4 in the warm-up, which includes a full-size r64 micro-batch.
+  - Peak 7.7 GB per T4 in the warm-up of the final version, which includes a full-size r64 micro-batch.
+  - A step of any size (a job above the step budget runs once its GPU has no other batch work, and fast jobs always run) is split into micro-batches, so memory does not depend on the step budget.
 - **Isolation inside a shared batch**:
   - A row only touches its own job's LoRA weights, so a job's gradients come only from its own rows.
   - Each job has its own loss weight, norm, clipping, optimizer and fp16 loss scale.
@@ -78,11 +81,11 @@ Isolation: canary [{'neighbour': 'N0', 'with_A': 5.098912835121155, 'without_A':
 | 5 | The hand-written forward equals HF/PEFT | CPU fp32, 2-layer random Qwen3: hidden states vs HF; loss with the exported adapter vs PeftModel | Hidden states match exactly (same ops in the same order); loss Δ ≤ 2e-5 (fp16 export) | Confirmed |
 | 6 | The hand-written forward is faster on T4 | Timing on a Kaggle T4, same step shapes | 8×400 step 1.38 → 0.91 s; forward without grad 0.43 → 0.25 s; warm-up peak memory 11.3 → 7.9 GB | Confirmed |
 | 7 | Row 6 lifts the harness score | Full harness run | Score 1.865: steady 1.589, burst 2.960, mixed 1.204, tiny 2.135; 186/186 in SLA | Confirmed |
-| 8 | Stacking all jobs' LoRA weights and applying them with one gather-bmm per layer (11 tensors per job instead of 392) keeps the training exact | CPU fp32: 3 jobs with ranks 4/8/16 and different targets trained in one shared step, PEFT loss vs ours; one job alone vs shared | Loss Δ ≤ 2e-5; alone vs shared max parameter Δ 4.7e-6 (v1 code: 1.0e-5; summation order only) | Confirmed |
+| 8 | Stacking all jobs' LoRA weights and applying them with one gather-bmm per layer (a job holds 11 parameter tensors, one A per module group and one B per module, instead of 392 per-layer ones) keeps the training exact | CPU fp32: 3 jobs with ranks 4/8/16 and different targets trained in one shared step, PEFT loss vs ours; one job alone vs shared | Loss Δ ≤ 2e-5; alone vs shared max parameter Δ 4.7e-6 (v1 code: 1.0e-5; summation order only) | Confirmed |
 | 9 | Row 8 cuts the per-job cost of shared steps on T4 | Warm-up benchmark on Kaggle T4 | 4 jobs × (1×200) shared step 0.70 s (v1) → 0.38 (row 6) → 0.27 s; 8×512 r64 step 2.02 → 1.22 s | Confirmed |
 | 10 | Rows 8 and 9 lift the harness score | 4 full harness runs of the stacked-LoRA code | 1.903, 1.855, 1.893, 1.865 (mean 1.879, vs 1.865 for row 7); 186/186 in SLA in every run | Rejected at harness level. The gain is within run noise (row 12); the step-time gain (row 9) is real but the arrival schedule bounds the score. Kept as the final code because it is exact and faster |
 | 11 | Capping steps that carry a fast job at 4 jobs keeps fast jobs fast | A/B with the same code, cap on vs off, 2 full harness runs each | Cap on: 1.903 / 1.855, fast p95 slowdown 1.41 / 1.37. Cap off: 1.893 / 1.865, fast p95 1.28 / 1.37 | Rejected. No difference in score (mean 1.879 both ways) and no better fast-job tail; the cap is off in the final version |
-| 12 | The harness score is stable from run to run on Kaggle | The 4 runs of rows 10 and 11, on different Kaggle sessions | 1.855 – 1.903; burst alone 2.909 – 3.118 | Rejected. About ±1.3% around the mean, so single-run differences under ~3% are noise |
+| 12 | The harness score is stable from run to run on Kaggle | Repeat runs of identical code on different Kaggle sessions | Cap on: 1.903 vs 1.855 (2.5% apart). Cap off: 1.893 vs 1.865 (1.5% apart). Burst alone ranges 2.909–3.118 | Rejected. Single-run differences under about 3% are noise. The row 7 run and the notebook run both score 1.865, from different per-scenario ratios |
 
 ## What is real, and the limits
 
